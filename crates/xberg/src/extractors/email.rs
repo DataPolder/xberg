@@ -315,15 +315,16 @@ fn process_node(
             crate::types::NodeContent::Formula { text } => {
                 builder.push_formula(text.as_str(), None, None);
             }
-            crate::types::NodeContent::MetadataBlock { entries } => {
-                builder.push_metadata_block(
-                    &entries
-                        .iter()
-                        .map(|entry| (entry.key.clone(), entry.value.clone()))
-                        .collect::<Vec<_>>(),
-                    None,
-                );
-            }
+            // DataPolder #3471 (X62): the HTML body's own `<head>` `<meta name=… content=…>`
+            // (the only metadata block the HTML walker emits) is page markup -- Outlook's
+            // `Generator: Microsoft Word 15 (filtered medium)` -- not mail text. The mail's
+            // own headers (Subject/From/To/Date) are pushed by `build_internal_document`
+            // before the body, and stay. EPUB drops this block the same way.
+            crate::types::NodeContent::MetadataBlock { .. } => {}
+            // DataPolder #3471 (X62): the walker keeps `<style>` and `<script>` content as a
+            // raw block. Falling through to the paragraph arm below put a Word-HTML mail's
+            // whole stylesheet (`@font-face …`, `p.MsoNormal …`) into its body text.
+            crate::types::NodeContent::RawBlock { .. } => {}
             crate::types::NodeContent::Quote => {
                 builder.push_quote_start();
                 for &child_idx in &node.children {
@@ -1077,6 +1078,52 @@ Content-Type: text/html; charset=utf-8
             paragraph_count, 2,
             "Should have exactly 2 body paragraphs (no duplicates)"
         );
+    }
+
+    /// DataPolder #3471 (X62): a Word-HTML mail's `<style>` (with or without the
+    /// `<!-- … -->` wrapper), a `<script>` and the `<head>`'s `<meta name="Generator">`
+    /// never reach the body text; the mail's own headers and every body paragraph do.
+    #[test]
+    fn test_email_html_head_style_and_script_are_not_text() {
+        for style in [
+            "<style><!--\n/* Font Definitions */\n@font-face {font-family:\"Cambria Math\";}\np.MsoNormal {margin:0cm;}\n--></style>",
+            "<style>\np.MsoNormal {margin:0cm;}\ndiv.WordSection1 {page:WordSection1;}\n</style>",
+        ] {
+            let eml = format!(
+                "From: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nSubject: Style test\r\n\
+                 Content-Type: text/html; charset=utf-8\r\n\r\n\
+                 <html><head><meta name=\"Generator\" content=\"Microsoft Word 15 (filtered medium)\">{style}\
+                 <script>var tracking = 1;</script></head>\
+                 <body><div class=WordSection1><p class=MsoNormal>Body paragraph one.</p>\
+                 <p class=MsoNormal>Body paragraph two.</p></div></body></html>\r\n"
+            );
+            let extractor = EmailExtractor::new();
+            let doc = extractor
+                .extract_sync(eml.as_bytes(), "message/rfc822", &ExtractionConfig::default())
+                .unwrap();
+            let text: String = doc
+                .elements
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for markup in [
+                "MsoNormal",
+                "@font-face",
+                "WordSection1",
+                "Generator",
+                "Microsoft Word 15",
+                "tracking",
+                "<!--",
+            ] {
+                assert!(!text.contains(markup), "{markup:?} reached the text: {text:?}");
+            }
+            assert!(
+                text.contains("Body paragraph one.") && text.contains("Body paragraph two."),
+                "{text:?}"
+            );
+            assert!(text.contains("Style test"), "the mail's own headers stay: {text:?}");
+        }
     }
 
     /// Regression test for task #727, from the consumer side: `process_node` already
